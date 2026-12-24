@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fitname"
+dynamic = ["version"]
+description = "Windows 上の長い日本語ファイル名を Linux / macOS でも扱える名前に整える"
+readme = "README.md"
+requires-python = ">=3.8"
+classifiers = [
+    "Environment :: Console",
+    "Natural Language :: Japanese",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3",
+    "Topic :: System :: Filesystems",
+]
+
+[project.scripts]
+fitname = "fitname:main"
+
+[tool.setuptools]
+py-modules = ["fitname"]
+
+[tool.setuptools.dynamic]
+version = { attr = "fitname.__version__" }

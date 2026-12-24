@@ -1,4 +1,5 @@
 __pycache__/
 *.pyc
-fitname-log-*.jsonl
-fitname-undo-*.jsonl
+build/
+dist/
+*.egg-info/

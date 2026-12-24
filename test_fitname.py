@@ -158,97 +158,324 @@ class TestOptions(unittest.TestCase):
                 fn.validate_options(bad)
 
 
+
+
+class TestSelected(unittest.TestCase):
+    def test_unselected_entries_are_kept(self):
+        long_a = "x" * 300 + ".txt"
+        long_b = "y" * 300 + ".txt"
+        res = {d.entry.name: d.new
+               for d in fn.resolve_names(files(long_a, long_b), OPTS, {long_a})}
+        self.assertEqual(res[long_b], long_b)
+        self.assertLessEqual(fn.utf8_len(res[long_a]), OPTS.max_bytes)
+
+    def test_selected_collides_with_unselected(self):
+        fixed = "x" * 236 + ".txt"           # 対象外 (ちょうど 240 バイト)
+        long = "x" * 300 + ".txt"
+        res = {d.entry.name: d.new
+               for d in fn.resolve_names(files(long, fixed), OPTS, {long})}
+        self.assertEqual(res[fixed], fixed)
+        self.assertEqual(res[long], "x" * 232 + " (2).txt")
+
+    def test_unchanged_selected_yields_to_unselected(self):
+        # 対象外の "README" と、対象の "Readme" は大文字小文字の違いだけで衝突する
+        res = {d.entry.name: d.new
+               for d in fn.resolve_names(files("README", "Readme"), OPTS, {"README"})}
+        self.assertEqual(res["Readme"], "Readme")
+        self.assertEqual(res["README"], "README (2)")
+
+
+class TestScope(unittest.TestCase):
+    def test_validate(self):
+        fn.validate_scope(fn.Scope())
+        fn.validate_scope(fn.Scope(recursive=True, contents_only=True))
+        for bad in (fn.Scope(directory_only=True, recursive=True),
+                    fn.Scope(directory_only=True, contents_only=True)):
+            with self.assertRaises(fn.OptionError):
+                fn.validate_scope(bad)
+
+    def test_accepts(self):
+        self.assertTrue(fn.Scope().accepts(True))
+        self.assertTrue(fn.Scope(type="f").accepts(False))
+        self.assertFalse(fn.Scope(type="f").accepts(True))
+        self.assertTrue(fn.Scope(type="d").accepts(True))
+
+
+# 実ファイルのテストで使う名前 (Linux で作れるよう 255 バイト未満にする)
+TOP = JP + "_最上位"          # 129 バイト
+SUB = JP + "_サブ"            # 126 バイト
+FA = JP * 2 + "_A.txt"        # 246 バイト
+FB = JP * 2 + "_B.txt"
+DEEP = JP * 2 + "_深い.txt"
+SHORT = "短い.txt"
+
+
 class TestFileSystem(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.root = os.path.join(self.tmp.name, "root")
-        os.mkdir(self.root)
+        self.work = os.path.join(self.tmp.name, "work")
+        os.mkdir(self.work)
         self.logdir = os.path.join(self.tmp.name, "logs")
-        os.mkdir(self.logdir)
+        self._env = os.environ.get("FITNAME_LOG_DIR")
+        os.environ["FITNAME_LOG_DIR"] = self.logdir
+        self._cwd = os.getcwd()
 
     def tearDown(self):
+        os.chdir(self._cwd)
+        if self._env is None:
+            os.environ.pop("FITNAME_LOG_DIR", None)
+        else:
+            os.environ["FITNAME_LOG_DIR"] = self._env
         self.tmp.cleanup()
 
-    def make(self, rel, content="x"):
-        path = os.path.join(self.root, rel)
+    # --- 補助 -------------------------------------------------------------
+
+    def p(self, *parts):
+        return os.path.join(self.work, *parts)
+
+    def make(self, *parts, content="x"):
+        path = self.p(*parts)
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w", encoding="utf-8") as f:
             f.write(content)
         return path
 
+    def build_tree(self):
+        self.make(TOP, FA, content="A")
+        self.make(TOP, FB, content="B")
+        self.make(TOP, SHORT, content="short")
+        self.make(TOP, SUB, DEEP, content="deep")
+
     def snapshot(self):
         out = {}
-        for dp, dns, fns in os.walk(self.root):
+        for dp, dns, fns in os.walk(self.work):
             for n in fns:
-                p = os.path.join(dp, n)
-                with open(p, encoding="utf-8") as f:
-                    out[os.path.relpath(p, self.root)] = f.read()
+                path = os.path.join(dp, n)
+                with open(path, encoding="utf-8", errors="replace") as f:
+                    out[os.path.relpath(path, self.work)] = f.read()
             for n in dns:
-                out[os.path.relpath(os.path.join(dp, n), self.root) + "/"] = None
+                out[os.path.relpath(os.path.join(dp, n), self.work) + "/"] = None
         return out
 
-    def run_cli(self, *argv):
+    def run_cli(self, *argv, max_bytes=True):
         argv = list(argv)
-        if argv[0] in ("scan", "apply"):
+        if max_bytes and "--undo" not in argv:
             argv += ["--max-bytes", str(FS_OPTS.max_bytes)]
         buf = io.StringIO()
+        err = io.StringIO()
         with redirect_stdout(buf):
-            code = fn.main(argv)
-        return code, buf.getvalue()
+            stderr, sys.stderr = sys.stderr, err
+            try:
+                code = fn.main(argv)
+            finally:
+                sys.stderr = stderr
+        return code, buf.getvalue() + err.getvalue()
 
-    def build_tree(self):
-        d1 = JP + "_資料フォルダ"               # 139 バイト
-        d2 = JP * 2 + "a"                       # 241 バイト
-        self.make(os.path.join(d1, d2, JP * 2 + "_A.txt"), "A")
-        self.make(os.path.join(d1, d2, JP * 2 + "_B.txt"), "B")
-        self.make(os.path.join(d1, "短い名前.txt"), "short")
-        self.make("a:b.txt", "colon")
-        self.make(unicodedata.normalize("NFD", "ガイド.md"), "nfd")
+    def names_in(self, *parts):
+        return sorted(os.listdir(self.p(*parts)))
 
-    def test_apply_and_undo(self):
+    def assert_fits(self, name):
+        self.assertLessEqual(fn.utf8_len(name), FS_OPTS.max_bytes, name)
+
+    def only_one(self, names, prefix):
+        hits = [n for n in names if n.startswith(prefix)]
+        self.assertEqual(len(hits), 1, (prefix, names))
+        return hits[0]
+
+    # --- 対象の範囲 -------------------------------------------------------
+
+    def test_single_file(self):
         self.build_tree()
-        before = self.snapshot()
-        log = os.path.join(self.logdir, "apply.jsonl")
-
-        code, out = self.run_cli("apply", self.root, "--yes", "--log", log)
+        code, out = self.run_cli("-y", self.p(TOP, FA))
         self.assertEqual(code, 0, out)
         self.assertIn("変更が必要な名前は残っていません", out)
-        after = self.snapshot()
-        self.assertEqual(sorted(v for v in before.values() if v),
-                         sorted(v for v in after.values() if v))
-        for rel in after:
-            for part in rel.rstrip("/").split(os.sep):
-                self.assertLessEqual(fn.utf8_len(part), FS_OPTS.max_bytes, part)
-                self.assertEqual(part, unicodedata.normalize("NFC", part))
-        self.assertIn("a：b.txt", after)
-        # 2つのファイルは切り詰めで衝突するので片方に番号
-        self.assertEqual(sum(1 for r in after if r.endswith(" (2).txt")), 1)
+        self.assertIn(TOP, os.listdir(self.work))          # フォルダはそのまま
+        names = self.names_in(TOP)
+        self.assertIn(FB, names)                            # 兄弟もそのまま
+        self.assertNotIn(FA, names)
+        new = [n for n in names if n not in (FB, SHORT, SUB)]
+        self.assertEqual(len(new), 1)
+        self.assert_fits(new[0])
 
-        code, out = self.run_cli("undo", log, "--yes", "--log",
-                                 os.path.join(self.logdir, "undo.jsonl"))
+    def test_single_file_collides_with_sibling(self):
+        fixed = "x" * 96 + ".txt"            # ちょうど 100 バイト
+        self.make("d", fixed, content="fixed")
+        self.make("d", "x" * 150 + ".txt", content="long")
+        self.make("d", "y" * 150 + ".txt", content="other")
+        code, out = self.run_cli("-y", self.p("d", "x" * 150 + ".txt"))
         self.assertEqual(code, 0, out)
-        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(self.names_in("d"),
+                         sorted([fixed, "x" * 92 + " (2).txt", "y" * 150 + ".txt"]))
 
-    def test_scan_changes_nothing(self):
+    def test_folder_default_is_self_and_direct_children(self):
+        self.build_tree()
+        code, out = self.run_cli("-y", self.p(TOP))
+        self.assertEqual(code, 0, out)
+        top = self.only_one(os.listdir(self.work), JP[:10])
+        self.assertNotEqual(top, TOP)
+        names = self.names_in(top)
+        self.assertIn(SHORT, names)
+        self.assertNotIn(FA, names)
+        self.assertNotIn(SUB, names)
+        for n in names:
+            self.assert_fits(n)
+        sub = [n for n in names if os.path.isdir(self.p(top, n))][0]
+        self.assertEqual(self.names_in(top, sub), [DEEP])   # 孫はそのまま
+
+    def test_recursive(self):
+        self.build_tree()
+        code, out = self.run_cli("-y", "-r", self.p(TOP))
+        self.assertEqual(code, 0, out)
+        for rel in self.snapshot():
+            for part in rel.rstrip("/").split(os.sep):
+                self.assert_fits(part)
+        # 切り詰めで A と B が衝突するので、片方に番号
+        self.assertEqual(sum(1 for r in self.snapshot() if r.endswith(" (2).txt")), 1)
+
+    def test_directory_only(self):
+        self.build_tree()
+        code, out = self.run_cli("-y", "-d", self.p(TOP))
+        self.assertEqual(code, 0, out)
+        top = self.only_one(os.listdir(self.work), JP[:10])
+        self.assertNotEqual(top, TOP)
+        self.assertEqual(self.names_in(top), sorted([FA, FB, SHORT, SUB]))
+
+    def test_contents_recursive_keeps_self(self):
+        self.build_tree()
+        code, out = self.run_cli("-y", "-r", "-c", self.p(TOP))
+        self.assertEqual(code, 0, out)
+        self.assertEqual(os.listdir(self.work), [TOP])
+        names = self.names_in(TOP)
+        self.assertNotIn(FA, names)
+        self.assertNotIn(SUB, names)
+        sub = [n for n in names if os.path.isdir(self.p(TOP, n))][0]
+        self.assertNotIn(DEEP, self.names_in(TOP, sub))
+
+    def test_type_filter(self):
+        self.build_tree()
+        code, out = self.run_cli("-y", "-r", "--type", "f", self.p(TOP))
+        self.assertEqual(code, 0, out)
+        self.assertEqual(os.listdir(self.work), [TOP])
+        self.assertIn(SUB, self.names_in(TOP))
+        self.assertNotIn(FA, self.names_in(TOP))
+        self.assertNotIn(DEEP, self.names_in(TOP, SUB))
+
+    def test_type_dirs_only(self):
+        self.build_tree()
+        code, out = self.run_cli("-y", "-r", "--type", "d", self.p(TOP))
+        self.assertEqual(code, 0, out)
+        top = self.only_one(os.listdir(self.work), JP[:10])
+        self.assertNotEqual(top, TOP)
+        names = self.names_in(top)
+        self.assertIn(FA, names)
+        self.assertNotIn(SUB, names)
+
+    def test_dot_means_contents(self):
+        self.build_tree()
+        os.chdir(self.p(TOP))
+        code, out = self.run_cli("-y", ".")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(os.listdir(self.work), [TOP])
+        self.assertNotIn(FA, self.names_in(TOP))
+
+    def test_dot_with_directory_only_is_error(self):
+        self.build_tree()
+        os.chdir(self.p(TOP))
+        code, out = self.run_cli("-y", "-d", ".")
+        self.assertEqual(code, 2, out)
+
+    def test_argument_errors_change_nothing(self):
         self.build_tree()
         before = self.snapshot()
-        report = os.path.join(self.logdir, "r.tsv")
-        code, out = self.run_cli("scan", self.root, "--report", report)
-        self.assertEqual(code, 0)
+        cases = [
+            ("-y", "-c", self.p(TOP, FA)),                     # -c をファイルに
+            ("-y", "-d", "-r", self.p(TOP)),                   # 矛盾
+            ("-y", self.p(TOP, FA), self.p("存在しない")),       # 1つでも存在しない
+            ("-y",),                                           # パスなし
+            ("--undo", "-y", self.p(TOP)),                     # --undo とパス
+        ]
+        for argv in cases:
+            code, out = self.run_cli(*argv)
+            self.assertEqual(code, 2, (argv, out))
+            self.assertEqual(self.snapshot(), before, argv)
+
+    def test_overlapping_targets(self):
+        self.build_tree()
+        code, out = self.run_cli("-y", self.p(TOP), self.p(TOP, FA), self.p(TOP, SUB, DEEP))
+        self.assertEqual(code, 0, out)
+        self.assertIn("変更が必要な名前は残っていません", out)
+        top = self.only_one(os.listdir(self.work), JP[:10])
+        sub = [n for n in self.names_in(top) if os.path.isdir(self.p(top, n))][0]
+        self.assertNotIn(DEEP, self.names_in(top, sub))
+
+    def test_two_targets_in_same_folder_collide(self):
+        self.build_tree()
+        code, out = self.run_cli("-y", self.p(TOP, FA), self.p(TOP, FB))
+        self.assertEqual(code, 0, out)
+        names = self.names_in(TOP)
+        self.assertEqual(sum(1 for n in names if n.endswith(" (2).txt")), 1)
+        self.assertEqual(len(names), 4)
+
+    # --- 実行・ログ・元に戻す ---------------------------------------------
+
+    def test_undo_latest(self):
+        self.build_tree()
+        before = self.snapshot()
+        code, out = self.run_cli("-y", "-r", self.p(TOP))
+        self.assertEqual(code, 0, out)
+        self.assertNotEqual(self.snapshot(), before)
+        self.assertEqual(len(os.listdir(self.logdir)), 1)
+        code, out = self.run_cli("--undo", "-y")
+        self.assertEqual(code, 0, out)
         self.assertEqual(self.snapshot(), before)
+        self.assertEqual(len(os.listdir(self.logdir)), 2)
+
+    def test_undo_dry_run(self):
+        self.build_tree()
+        self.run_cli("-y", "-r", self.p(TOP))
+        after = self.snapshot()
+        code, out = self.run_cli("--undo", "-n")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.snapshot(), after)
+
+    def test_undo_without_logs(self):
+        code, out = self.run_cli("--undo", "-y")
+        self.assertEqual(code, 2, out)
+        self.assertIn("ログがありません", out)
+
+    def test_dry_run_changes_nothing(self):
+        self.build_tree()
+        before = self.snapshot()
+        report = os.path.join(self.tmp.name, "r.tsv")
+        code, out = self.run_cli("-n", "-r", self.p(TOP), "--report", report)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.snapshot(), before)
+        self.assertFalse(os.path.exists(self.logdir))
         with open(report, encoding="utf-8-sig") as f:
             rows = f.read().splitlines()
         self.assertEqual(rows[0].split("\t")[0], "種別")
-        self.assertGreaterEqual(len(rows), 6)
+        self.assertEqual(len(rows), 1 + 5)
+
+    def test_no_tty_without_yes_cancels(self):
+        self.build_tree()
+        before = self.snapshot()
+        stdin, sys.stdin = sys.stdin, io.StringIO("y\n")
+        try:
+            code, out = self.run_cli(self.p(TOP))
+        finally:
+            sys.stdin = stdin
+        self.assertEqual(code, 1, out)
+        self.assertEqual(self.snapshot(), before)
 
     def test_does_not_overwrite_if_target_appears(self):
         long = JP * 2 + ".txt"
-        self.make(long, "original")
-        plan = fn.build_plan(self.root, FS_OPTS)
+        self.make(long, content="original")
+        plan = fn.build_plan([self.p(long)], FS_OPTS)
         item, = plan.items
-        self.make(item.new, "intruder")      # 計画後に同じ名前のファイルが作られた
-        done, errors = fn.run_ops(fn.plan_to_ops(plan),
-                                  os.path.join(self.logdir, "l.jsonl"), fn._header("apply", self.root))
+        self.make(item.new, content="intruder")      # 計画後に同じ名前のファイルが作られた
+        os.makedirs(self.logdir)
+        done, errors = fn.run_ops(fn.plan_to_ops(plan), os.path.join(self.logdir, "l.jsonl"),
+                                  fn._header("apply", plan.targets))
         self.assertEqual(done, 0)
         self.assertEqual(len(errors), 1)
         snap = self.snapshot()
@@ -256,67 +483,115 @@ class TestFileSystem(unittest.TestCase):
         self.assertEqual(snap[item.new], "intruder")
 
     def test_log_is_never_overwritten(self):
-        log = os.path.join(self.logdir, "l.jsonl")
+        log = os.path.join(self.tmp.name, "l.jsonl")
         open(log, "w").close()
         self.make(JP * 2 + ".txt")
-        code, _ = self.run_cli("apply", self.root, "--yes", "--log", log)
+        before = self.snapshot()
+        code, _ = self.run_cli("-y", "--log", log, self.p(JP * 2 + ".txt"))
         self.assertEqual(code, 2)
+        self.assertEqual(self.snapshot(), before)
 
     def test_symlink_renamed_but_not_followed(self):
         outside = os.path.join(self.tmp.name, "outside")
         os.mkdir(outside)
         with open(os.path.join(outside, JP * 2 + ".txt"), "w") as f:
             f.write("o")
-        link = os.path.join(self.root, JP * 2 + "_link")
+        link = self.p("d", JP * 2 + "_link")
+        os.makedirs(os.path.dirname(link))
         try:
             os.symlink(outside, link)
         except (OSError, NotImplementedError):
             self.skipTest("symlink を作れません")
-        plan = fn.build_plan(self.root, FS_OPTS)
+        plan = fn.build_plan([self.p("d")], FS_OPTS, fn.Scope(recursive=True, contents_only=True))
         self.assertEqual([it.old for it in plan.items], [JP * 2 + "_link"])
 
     def test_exclude(self):
-        self.make(os.path.join(".git", JP * 2 + ".txt"))
-        self.make(JP * 2 + ".txt")
-        plan = fn.build_plan(self.root, fn.Options(max_bytes=100, exclude=(".git",)))
-        self.assertEqual([it.rel_parent for it in plan.items], [""])
+        self.make("d", ".git", JP * 2 + ".txt")
+        self.make("d", JP * 2 + ".txt")
+        plan = fn.build_plan([self.p("d")], fn.Options(max_bytes=100, exclude=(".git",)),
+                             fn.Scope(recursive=True, contents_only=True))
+        self.assertEqual([it.parent for it in plan.items], [self.p("d")])
 
     def test_path_warning(self):
-        d = os.path.join(*(["深い階層のフォルダ名" * 3] * 5))   # 各 90 バイト
-        self.make(os.path.join(d, "f.txt"))
-        plan = fn.build_plan(self.root, fn.Options(max_bytes=100, max_path_bytes=300))
+        deep = ["深い階層のフォルダ名" * 3] * 5             # 各 90 バイト
+        self.make("d", *deep, "f.txt")
+        plan = fn.build_plan([self.p("d")], fn.Options(max_bytes=100, max_path_bytes=300),
+                             fn.Scope(recursive=True, contents_only=True))
         self.assertTrue(plan.path_warnings)
         self.assertFalse(plan.items)
+        # 基準は指定したフォルダ (-c のとき)。先頭は "d" を含まない
+        self.assertTrue(plan.path_warnings[0][0].startswith(deep[0]))
+
+    def test_path_warning_counts_renamed_parents(self):
+        # 長い親フォルダが切り詰められれば、その分だけパスも短くなる
+        self.make(TOP, "f.txt")
+        plan = fn.build_plan([self.p(TOP)], fn.Options(max_bytes=100, max_path_bytes=110),
+                             fn.Scope(recursive=True))
+        self.assertEqual(plan.path_warnings, [])
+        plan = fn.build_plan([self.p(TOP)], fn.Options(max_bytes=100, max_path_bytes=100),
+                             fn.Scope(recursive=True))
+        self.assertEqual(len(plan.path_warnings), 1)
 
     @unittest.skipIf(os.name == "nt", "POSIX 専用")
     def test_undecodable_bytes(self):
-        path = os.path.join(os.fsencode(self.root), b"bad\xff.txt")
+        os.mkdir(self.p("d"))
+        path = os.path.join(os.fsencode(self.p("d")), b"bad\xff.txt")
         with open(path, "w") as f:
             f.write("b")
-        code, out = self.run_cli("apply", self.root, "--yes", "--log",
-                                 os.path.join(self.logdir, "l.jsonl"))
+        code, out = self.run_cli("-y", "-c", self.p("d"))
         self.assertEqual(code, 0, out)
-        self.assertIn("bad_.txt", os.listdir(self.root))
+        self.assertIn("bad_.txt", os.listdir(self.p("d")))
 
     def test_broken_last_log_line_is_ignored(self):
-        self.make(JP * 2 + ".txt", "z")
-        log = os.path.join(self.logdir, "l.jsonl")
-        self.run_cli("apply", self.root, "--yes", "--log", log)
+        self.make(JP * 2 + ".txt", content="z")
+        log = os.path.join(self.tmp.name, "l.jsonl")
+        self.run_cli("-y", "--log", log, self.p(JP * 2 + ".txt"))
         with open(log, "a", encoding="utf-8") as f:
             f.write('{"parent": "x", "ol')
-        code, out = self.run_cli("undo", log, "--yes", "--log", os.path.join(self.logdir, "u.jsonl"))
+        code, out = self.run_cli("--undo", log, "-y")
         self.assertEqual(code, 0, out)
         self.assertIn("最終行が壊れていた", out)
-        self.assertIn(JP * 2 + ".txt", os.listdir(self.root))
+        self.assertIn(JP * 2 + ".txt", os.listdir(self.work))
 
     def test_log_header(self):
         self.make(JP * 2 + ".txt")
-        log = os.path.join(self.logdir, "l.jsonl")
-        self.run_cli("apply", self.root, "--yes", "--log", log)
-        with open(log, encoding="utf-8") as f:
+        self.run_cli("-y", self.p(JP * 2 + ".txt"))
+        log, = os.listdir(self.logdir)
+        self.assertTrue(log.endswith("-apply.jsonl"))
+        with open(os.path.join(self.logdir, log), encoding="utf-8") as f:
             header = json.loads(f.readline())
         self.assertEqual(header["format"], fn.LOG_FORMAT)
-        self.assertEqual(header["root"], os.path.abspath(self.root))
+        self.assertEqual(header["version"], fn.LOG_VERSION)
+        self.assertEqual(header["targets"], [self.p(JP * 2 + ".txt")])
+
+    def test_undo_version1_log(self):
+        self.make("new.txt", content="v1")
+        log = os.path.join(self.tmp.name, "v1.jsonl")
+        with open(log, "w", encoding="utf-8") as f:
+            f.write(json.dumps({"format": fn.LOG_FORMAT, "version": 1, "kind": "apply",
+                                "root": self.work}) + "\n")
+            f.write(json.dumps({"parent": self.work, "old": "old.txt", "new": "new.txt",
+                                "dir": False}) + "\n")
+        code, out = self.run_cli("--undo", log, "-y")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(os.listdir(self.work), ["old.txt"])
+
+    # --- ワイルドカード ---------------------------------------------------
+
+    def test_expand_args_windows(self):
+        self.make("d", "[重要]" + JP + ".txt")
+        self.make("d", JP + ".txt")
+        self.make("d", "memo.md")
+        got = fn.expand_args([self.p("d", "*.txt")], windows=True)
+        self.assertEqual([os.path.basename(g) for g in got],
+                         sorted(["[重要]" + JP + ".txt", JP + ".txt"]))
+        # [ ] はワイルドカードとして扱わない
+        got = fn.expand_args([self.p("d", "[重要]*")], windows=True)
+        self.assertEqual([os.path.basename(g) for g in got], ["[重要]" + JP + ".txt"])
+        with self.assertRaises(fn.TargetError):
+            fn.expand_args([self.p("d", "*.xlsx")], windows=True)
+        # Windows 以外ではシェルに任せる
+        self.assertEqual(fn.expand_args(["a*b"], windows=False), ["a*b"])
 
 
 if __name__ == "__main__":
