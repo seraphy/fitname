@@ -4,6 +4,8 @@
 import io
 import json
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import unicodedata
@@ -210,9 +212,23 @@ DEEP = JP * 2 + "_深い.txt"
 SHORT = "短い.txt"
 
 
+class _TempDir:
+    r"""後片付けで失敗しても止まらない一時フォルダ。
+
+    Windows では長いパスや使用中のファイルの削除に失敗することがあるため、
+    \\?\ を付けて削除し、残ってしまったものは無視する。
+    """
+
+    def __init__(self):
+        self.name = tempfile.mkdtemp(prefix="fitname-test-")
+
+    def cleanup(self):
+        shutil.rmtree(fn.lp(self.name), ignore_errors=True)
+
+
 class TestFileSystem(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = _TempDir()
         self.work = os.path.join(self.tmp.name, "work")
         os.mkdir(self.work)
         self.logdir = os.path.join(self.tmp.name, "logs")
@@ -532,7 +548,8 @@ class TestFileSystem(unittest.TestCase):
                              fn.Scope(recursive=True))
         self.assertEqual(len(plan.path_warnings), 1)
 
-    @unittest.skipIf(os.name == "nt", "POSIX 専用")
+    @unittest.skipIf(os.name == "nt", "Windows のファイル名は UTF-16 なので起こらない")
+    @unittest.skipIf(sys.platform == "darwin", "APFS は不正な UTF-8 の名前を作れない")
     def test_undecodable_bytes(self):
         os.mkdir(self.p("d"))
         path = os.path.join(os.fsencode(self.p("d")), b"bad\xff.txt")
@@ -592,6 +609,58 @@ class TestFileSystem(unittest.TestCase):
             fn.expand_args([self.p("d", "*.xlsx")], windows=True)
         # Windows 以外ではシェルに任せる
         self.assertEqual(fn.expand_args(["a*b"], windows=False), ["a*b"])
+
+
+FITNAME_PY = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fitname.py")
+
+
+class TestOutputEncoding(unittest.TestCase):
+    """出力をファイルやパイプに書き出すときの文字コード。
+
+    Windows では、書き出し先がコンソールでなければ ANSI コードページ
+    (日本語版は cp932、英語版は cp1252) が使われる。PYTHONIOENCODING で
+    それぞれを再現し、書き出せない文字があっても止まらないことを確かめる。
+    """
+
+    # 絵文字は cp932 にない。日本語は cp1252 にない
+    NAME = JP * 2 + "\U0001F389.txt"           # 248 バイト
+
+    def setUp(self):
+        self.tmp = _TempDir()
+        self.work = os.path.join(self.tmp.name, "work")
+        os.mkdir(self.work)
+        with open(os.path.join(self.work, self.NAME), "w", encoding="utf-8") as f:
+            f.write("x")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_fitname(self, encoding):
+        env = dict(os.environ)
+        env["PYTHONIOENCODING"] = encoding
+        env["FITNAME_LOG_DIR"] = os.path.join(self.tmp.name, "logs")
+        env.pop("PYTHONUTF8", None)
+        proc = subprocess.run(
+            [sys.executable, FITNAME_PY, "-n", "--max-bytes", "100",
+             os.path.join(self.work, self.NAME)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode(encoding, "replace"))
+        return proc.stdout.decode(encoding)
+
+    def test_cp932(self):
+        out = self.run_fitname("cp932")
+        self.assertIn(JP[:10], out)                 # 日本語はそのまま書ける
+        self.assertIn("\\U0001f389", out)          # cp932 にない文字は \UXXXXXXXX になる
+        self.assertIn("変更: 1 件", out)
+
+    def test_cp1252(self):
+        out = self.run_fitname("cp1252")
+        self.assertNotIn(JP[:10], out)
+        self.assertIn("\\u682a", out)              # 「株」が \uXXXX になる
+
+    def test_utf8(self):
+        out = self.run_fitname("utf-8")
+        self.assertIn(self.NAME, out)
 
 
 if __name__ == "__main__":

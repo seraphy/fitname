@@ -1,5 +1,7 @@
 # fitname
 
+[![test](https://github.com/seraphy/fitname/actions/workflows/test.yml/badge.svg)](https://github.com/seraphy/fitname/actions/workflows/test.yml)
+
 Windows 上の長い日本語ファイル名を、Linux / macOS でも扱える名前に整えるツールです。
 フォルダ構造はそのままにして、名前だけを直します。
 MEGA などのクラウドドライブに上げる前に、Windows 上で実行することを想定しています。
@@ -204,6 +206,32 @@ py -m unittest -v test_fitname
 
 Linux では 255 バイトを超える名前のファイルを作れません。そのため、実際にファイルを作るテストは
 `--max-bytes 100` に下げて行っています。
+
+### CI
+
+GitHub Actions で、push と Pull Request のたびに次のことを確かめます
+（[`.github/workflows/test.yml`](.github/workflows/test.yml)）。
+
+- Windows・macOS・Ubuntu で、Python の最新版を使って単体テストを実行する
+- pipx でインストールし、`fitname` コマンドが動くことを確かめる
+- [vermin](https://github.com/netromdk/vermin) で、Python 3.8 で使えない書き方がないかを調べる
+
+出力をファイルやパイプに書き出すときの文字コード（日本語版 Windows の cp932、英語版の cp1252）は、
+`PYTHONIOENCODING` を指定してテストの中で再現しています。
+
+### Python 3.8 で確かめる
+
+CI は最新版の Python で動かしています。3.8 での動作は、ときどき手元で確かめてください。
+
+```bat
+py -3.8 -m unittest -v test_fitname
+```
+
+3.8 が入っていなければ、[uv](https://docs.astral.sh/uv/) でその場で取得して実行できます。
+
+```bat
+uv run --no-project --python 3.8 python -m unittest -v test_fitname
+```
 
 ## ライセンス
 

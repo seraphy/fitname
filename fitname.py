@@ -469,7 +469,8 @@ def expand_args(args: Sequence[str], windows: Optional[bool] = None) -> List[str
         if windows and ("*" in a or "?" in a):
             pattern = a.replace("[", "[[]")
             try:
-                matches = glob.glob(pattern, include_hidden=True)  # type: ignore[call-arg]
+                # 3.10 以前は下の except で代わりの処理に切り替える
+                matches = glob.glob(pattern, include_hidden=True)  # type: ignore[call-arg]  # novermin
             except TypeError:   # Python 3.10 以前
                 matches = glob.glob(pattern)
             if not matches:
