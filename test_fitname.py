@@ -226,7 +226,17 @@ class _TempDir:
         shutil.rmtree(fn.lp(self.name), ignore_errors=True)
 
 
-class TestFileSystem(unittest.TestCase):
+def _makedirs(path):
+    """260 文字を超えるパスでも作れる os.makedirs。"""
+    if os.path.isdir(fn.lp(path)):
+        return
+    _makedirs(os.path.dirname(path))
+    os.mkdir(fn.lp(path))
+
+
+class _FsCase(unittest.TestCase):
+    """実ファイルを使うテストの共通部分 (テストは持たない)。"""
+
     def setUp(self):
         self.tmp = _TempDir()
         self.work = os.path.join(self.tmp.name, "work")
@@ -251,10 +261,14 @@ class TestFileSystem(unittest.TestCase):
 
     def make(self, *parts, content="x"):
         path = self.p(*parts)
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "w", encoding="utf-8") as f:
+        _makedirs(os.path.dirname(path))
+        with open(fn.lp(path), "w", encoding="utf-8") as f:
             f.write(content)
         return path
+
+    def read(self, *parts):
+        with open(fn.lp(self.p(*parts)), encoding="utf-8") as f:
+            return f.read()
 
     def build_tree(self):
         self.make(TOP, FA, content="A")
@@ -263,14 +277,15 @@ class TestFileSystem(unittest.TestCase):
         self.make(TOP, SUB, DEEP, content="deep")
 
     def snapshot(self):
+        root = fn.lp(self.work)
         out = {}
-        for dp, dns, fns in os.walk(self.work):
+        for dp, dns, fns in os.walk(root):
+            rel = dp[len(root):].lstrip("\\/")
             for n in fns:
-                path = os.path.join(dp, n)
-                with open(path, encoding="utf-8", errors="replace") as f:
-                    out[os.path.relpath(path, self.work)] = f.read()
+                with open(os.path.join(dp, n), encoding="utf-8", errors="replace") as f:
+                    out[os.path.join(rel, n)] = f.read()
             for n in dns:
-                out[os.path.relpath(os.path.join(dp, n), self.work) + "/"] = None
+                out[os.path.join(rel, n) + "/"] = None
         return out
 
     def run_cli(self, *argv, max_bytes=True):
@@ -288,7 +303,7 @@ class TestFileSystem(unittest.TestCase):
         return code, buf.getvalue() + err.getvalue()
 
     def names_in(self, *parts):
-        return sorted(os.listdir(self.p(*parts)))
+        return sorted(os.listdir(fn.lp(self.p(*parts))))
 
     def assert_fits(self, name):
         self.assertLessEqual(fn.utf8_len(name), FS_OPTS.max_bytes, name)
@@ -298,6 +313,8 @@ class TestFileSystem(unittest.TestCase):
         self.assertEqual(len(hits), 1, (prefix, names))
         return hits[0]
 
+
+class TestFileSystem(_FsCase):
     # --- 対象の範囲 -------------------------------------------------------
 
     def test_single_file(self):
@@ -609,6 +626,158 @@ class TestFileSystem(unittest.TestCase):
             fn.expand_args([self.p("d", "*.xlsx")], windows=True)
         # Windows 以外ではシェルに任せる
         self.assertEqual(fn.expand_args(["a*b"], windows=False), ["a*b"])
+
+
+class TestNfcNfdOnDisk(_FsCase):
+    @unittest.skipIf(sys.platform == "darwin", "APFS は NFC と NFD の名前を同じ名前として扱う")
+    def test_nfc_and_nfd_names_in_same_folder(self):
+        nfc = "が.txt"
+        nfd = unicodedata.normalize("NFD", nfc)
+        self.make("d", nfc, content="nfc")
+        self.make("d", nfd, content="nfd")
+        self.assertEqual(len(self.names_in("d")), 2)
+        code, out = self.run_cli("-y", "-c", self.p("d"))
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.names_in("d"), sorted([nfc, "が (2).txt"]))
+        self.assertEqual(self.read("d", "が (2).txt"), "nfd")
+
+
+# 実際の長さの名前。NTFS なら作れるが、UTF-8 では 255 バイトを超える
+R_TOP = JP * 3 + "_最上位"            # 124 文字, 372 バイト
+R_SUB = JP * 3 + "_サブ"              # 123 文字
+R_FA = JP * 5 + "_A.xlsx"             # 207 文字, 607 バイト
+R_FB = JP * 5 + "_B.xlsx"
+
+
+@unittest.skipUnless(os.name == "nt", "Windows 専用")
+class TestWindows(_FsCase):
+    """NTFS と Windows の API でしか確かめられないこと。上限は既定の 240 バイトで試す。"""
+
+    def run_real(self, *argv):
+        return self.run_cli(*argv, max_bytes=False)
+
+    def assert_fits_real(self, name):
+        self.assertLessEqual(fn.utf8_len(name), OPTS.max_bytes, name)
+
+    def test_real_length_names_and_long_paths(self):
+        self.make(R_TOP, R_FA, content="A")
+        self.make(R_TOP, R_FB, content="B")
+        self.make(R_TOP, R_SUB, R_FA, content="deep")
+        self.assertGreater(fn.utf8_len(R_FA), 255)
+        self.assertGreater(len(self.p(R_TOP, R_SUB, R_FA)), 260)   # MAX_PATH を超える
+        before = self.snapshot()
+
+        code, out = self.run_real("-y", "-r", self.p(R_TOP))
+        self.assertEqual(code, 0, out)
+        self.assertIn("変更が必要な名前は残っていません", out)
+        after = self.snapshot()
+        for rel in after:
+            for part in rel.rstrip("/").split(os.sep):
+                self.assert_fits_real(part)
+        self.assertEqual(sorted(v for v in before.values() if v),
+                         sorted(v for v in after.values() if v))
+        self.assertEqual(sum(1 for r in after if r.endswith(" (2).xlsx")), 1)
+
+        code, out = self.run_real("--undo", "-y")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_target_path_in_different_case(self):
+        name = "Report_" + JP * 3 + ".txt"
+        self.make("d", name)
+        typed = "report_" + JP * 3 + ".TXT"      # 実際の名前と大文字小文字が違う
+        code, out = self.run_real("-y", self.p("d", typed))
+        self.assertEqual(code, 0, out)
+        new, = self.names_in("d")
+        self.assertTrue(new.startswith("Report_"), new)   # 実際の名前から作る
+        self.assertTrue(new.endswith(".txt"), new)
+        self.assert_fits_real(new)
+
+    def test_same_folder_given_in_different_case(self):
+        # 同じフォルダを大文字小文字の違うパスで指定しても、1つのフォルダとして衝突を判定する
+        self.make("d", R_FA, content="A")
+        self.make("d", R_FB, content="B")
+        other = os.path.join(self.tmp.name, "WORK", "D", R_FB)
+        code, out = self.run_real("-y", self.p("d", R_FA), other)
+        self.assertEqual(code, 0, out)
+        names = self.names_in("d")
+        self.assertEqual(len(names), 2, names)
+        self.assertEqual(sum(1 for n in names if n.endswith(" (2).xlsx")), 1, names)
+
+    def test_case_only_collision_with_existing(self):
+        target = "ABC" + JP * 3 + ".txt"
+        desired, = names(files(target))
+        existing = "abc" + desired[3:]           # 切り詰めた名前と大文字小文字だけが違う
+        self.make("d", target, content="t")
+        self.make("d", existing, content="e")
+        code, out = self.run_real("-y", self.p("d", target))
+        self.assertEqual(code, 0, out)
+        names_ = self.names_in("d")
+        self.assertIn(existing, names_)
+        new, = [n for n in names_ if n != existing]
+        self.assertTrue(new.startswith("ABC") and new.endswith(" (2).txt"), new)
+        self.assertEqual(self.read("d", existing), "e")
+        self.assertEqual(self.read("d", new), "t")
+
+    def test_wildcard_expanded_by_fitname(self):
+        self.make("d", JP * 3 + "_1.txt")
+        self.make("d", JP * 3 + "_2.txt")
+        self.make("d", JP * 3 + ".md")
+        code, out = self.run_real("-y", self.p("d", "*.txt"))
+        self.assertEqual(code, 0, out)
+        names_ = self.names_in("d")
+        self.assertIn(JP * 3 + ".md", names_)           # 一致しないものはそのまま
+        self.assertNotIn(JP * 3 + "_1.txt", names_)
+        self.assertNotIn(JP * 3 + "_2.txt", names_)
+
+    def test_junction_is_renamed_but_not_followed(self):
+        import _winapi
+        outside = os.path.join(self.tmp.name, "outside")
+        os.mkdir(outside)
+        with open(os.path.join(outside, JP * 3 + ".txt"), "w", encoding="utf-8") as f:
+            f.write("o")
+        _makedirs(self.p("d"))
+        _winapi.CreateJunction(outside, self.p("d", JP * 3 + "_jn"))
+        plan = fn.build_plan([self.p("d")], OPTS, fn.Scope(recursive=True, contents_only=True))
+        self.assertEqual([it.old for it in plan.items], [JP * 3 + "_jn"])
+        code, out = self.run_real("-y", "-r", "-c", self.p("d"))
+        self.assertEqual(code, 0, out)
+        self.assertEqual(os.listdir(outside), [JP * 3 + ".txt"])
+
+    def test_open_file_is_reported_and_others_continue(self):
+        other = JP * 3 + "_other.txt"
+        self.make("d", R_FA, content="A")
+        self.make("d", other, content="o")
+        with open(fn.lp(self.p("d", R_FA)), encoding="utf-8"):
+            code, out = self.run_real("-y", "-c", self.p("d"))
+        self.assertEqual(code, 1, out)
+        self.assertIn("失敗: 1 件", out)
+        self.assertIn("再確認は省略", out)
+        names_ = self.names_in("d")
+        self.assertIn(R_FA, names_)           # 開いていたものは変わらない
+        self.assertNotIn(other, names_)       # 他は変わる
+        code, out = self.run_real("--undo", "-y")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.names_in("d"), sorted([R_FA, other]))
+
+    def test_folder_with_open_file_is_not_renamed(self):
+        self.make(R_TOP, "memo.txt")
+        with open(fn.lp(self.p(R_TOP, "memo.txt")), encoding="utf-8"):
+            code, out = self.run_real("-y", "-d", self.p(R_TOP))
+        self.assertEqual(code, 1, out)
+        self.assertIn(R_TOP, self.names_in())
+
+    def test_current_folder_is_not_renamed(self):
+        self.make(R_TOP, "sub", "f.txt")
+        for cwd in (self.p(R_TOP), self.p(R_TOP, "sub")):
+            with self.subTest(cwd=os.path.relpath(cwd, self.work)):
+                os.chdir(cwd)
+                try:
+                    code, out = self.run_real("-y", "-d", self.p(R_TOP))
+                finally:
+                    os.chdir(self._cwd)
+                self.assertEqual(code, 1, out)
+                self.assertIn(R_TOP, self.names_in())
 
 
 FITNAME_PY = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fitname.py")
