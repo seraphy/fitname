@@ -28,9 +28,8 @@ pipx install git+https://github.com/seraphy/fitname.git
 pipx upgrade fitname
 ```
 
-非公開のリポジトリなので、git が GitHub にログインしている必要があります
-（Git for Windows に含まれる Git Credential Manager で通常は大丈夫です）。
-うまくいかない場合は、clone したフォルダで `pipx install .` を実行してください。
+git が必要です（Git for Windows など）。
+clone したフォルダで `pipx install .` を実行してもインストールできます。
 開発中は `pipx install -e .` にすると、ソースの変更がすぐ反映されます。
 
 pipx を使わずに、`fitname.py` をコピーして `py fitname.py ...` で使うこともできます。
@@ -205,3 +204,7 @@ py -m unittest -v test_fitname
 
 Linux では 255 バイトを超える名前のファイルを作れません。そのため、実際にファイルを作るテストは
 `--max-bytes 100` に下げて行っています。
+
+## ライセンス
+
+[MIT License](LICENSE)
