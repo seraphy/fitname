@@ -213,6 +213,14 @@ GitHub Actions で、push と Pull Request のたびに次のことを確かめ�
 （[`.github/workflows/test.yml`](.github/workflows/test.yml)）。
 
 - Windows・macOS・Ubuntu で、Python の最新版を使って単体テストを実行する
+- Windows では、NTFS でしか作れない実際の長さの名前（UTF-8 で 255 バイト超）と既定の上限 240 バイトで、
+  次のことも確かめる
+  - 260 文字を超えるパスの操作
+  - 大文字小文字が実際と違うパスの指定（同じフォルダを違う書き方で2回指定した場合を含む）
+  - 既存の名前と大文字小文字だけが違う名前になる場合の番号付け
+  - ワイルドカードの展開
+  - ジャンクションの中をたどらないこと
+  - 開いているファイルや、それを含むフォルダ、作業中のフォルダのリネームが失敗したときの扱い
 - pipx でインストールし、`fitname` コマンドが動くことを確かめる
 - [vermin](https://github.com/netromdk/vermin) で、Python 3.8 で使えない書き方がないかを調べる
 
